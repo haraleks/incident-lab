@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,79 +11,64 @@ let base: string;
 let logs = "";
 
 type Listener = (event: unknown) => void;
+type FakeElement = {
+  textContent: string;
+  dataset: Record<string, string>;
+  listeners: Record<string, Listener>;
+  addEventListener: (type: string, listener: Listener) => void;
+  append: (...nodes: unknown[]) => void;
+};
+type Exchange = { path: string; sent: unknown; status: number; payload: unknown };
 
-class FakeElement {
-  textContent = "";
-  dataset: Record<string, string> = {};
-  values: Record<string, string> = {};
-  listeners = new Map<string, Listener>();
-  addEventListener(type: string, listener: Listener) {
-    this.listeners.set(type, listener);
+const elements = new Map<string, FakeElement>();
+const exchanges: Exchange[] = [];
+const realFetch = globalThis.fetch;
+
+function element(): FakeElement {
+  const created: FakeElement = {
+    textContent: "",
+    dataset: {},
+    listeners: {},
+    addEventListener(type, listener) {
+      created.listeners[type] = listener;
+    },
+    append() {},
+  };
+  return created;
+}
+
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
   }
-  append(..._nodes: unknown[]) {}
+}
+
+async function fakeFetch(path: string, options?: RequestInit): Promise<Response> {
+  const response = await realFetch(new URL(path, base), options);
+  const text = await response.text();
+  exchanges.push({
+    path,
+    sent: typeof options?.body === "string" ? parse(options.body) : undefined,
+    status: response.status,
+    payload: parse(text),
+  });
+  return new Response(text, { status: response.status, headers: response.headers });
 }
 
 class FakeFormData {
-  target: FakeElement;
-  constructor(target: FakeElement) {
-    this.target = target;
+  private readonly fields: Record<string, string | null>;
+  constructor(form: { fields: Record<string, string | null> }) {
+    this.fields = form.fields;
   }
   get(name: string): string | null {
-    return name in this.target.values ? this.target.values[name] : null;
-  }
-}
-
-type Call = {
-  path: string;
-  init: RequestInit | undefined;
-  result: Promise<{ status: number; text: string }>;
-};
-
-const elements = new Map<string, FakeElement>();
-const calls: Call[] = [];
-const realFetch = globalThis.fetch;
-const saved = new Map<string, PropertyDescriptor | undefined>();
-
-function setGlobal(name: string, value: unknown) {
-  saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
-  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
-}
-
-function installBrowser() {
-  setGlobal("document", {
-    querySelector(selector: string) {
-      let element = elements.get(selector);
-      if (!element) {
-        element = new FakeElement();
-        elements.set(selector, element);
-      }
-      return element;
-    },
-    createElement() {
-      return new FakeElement();
-    },
-  });
-  setGlobal("FormData", FakeFormData);
-  setGlobal("fetch", (path: string, init?: RequestInit) => {
-    const pending = realFetch(new URL(String(path), base), init);
-    const result = pending.then(async (response) => ({
-      status: response.status,
-      text: await response.clone().text(),
-    }));
-    calls.push({ path: String(path), init, result });
-    return pending;
-  });
-}
-
-function restoreBrowser() {
-  for (const [name, descriptor] of saved) {
-    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-    else Reflect.deleteProperty(globalThis, name);
+    return this.fields[name] ?? null;
   }
 }
 
 beforeAll(async () => {
-  dir = await mkdtemp(join(tmpdir(), "incident-lab-coupon-"));
+  dir = await mkdtemp(join(tmpdir(), "incident-lab-checkout-"));
   child = spawn(process.execPath, ["src/server.ts"], {
     env: {
       ...process.env,
@@ -91,7 +76,7 @@ beforeAll(async () => {
       PORT: "0",
       HOST: "127.0.0.1",
       RELEASE: "test-sha",
-      RUN_ID: "coupon-test",
+      RUN_ID: "checkout-test",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -115,12 +100,25 @@ beforeAll(async () => {
       }
     });
   });
-  installBrowser();
+
+  vi.stubGlobal("document", {
+    querySelector(selector: string) {
+      let found = elements.get(selector);
+      if (!found) {
+        found = element();
+        elements.set(selector, found);
+      }
+      return found;
+    },
+    createElement: () => element(),
+  });
+  vi.stubGlobal("FormData", FakeFormData);
+  vi.stubGlobal("fetch", fakeFetch);
   await import("../public/app.js");
 });
 
 afterAll(async () => {
-  restoreBrowser();
+  vi.unstubAllGlobals();
   if (child && child.exitCode === null) {
     const stopped = once(child, "exit");
     child.kill("SIGTERM");
@@ -129,80 +127,68 @@ afterAll(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
-function parse(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return text;
-  }
-}
-
-async function submitCheckout(coupon: string | null) {
+async function submitCheckout(coupon: string | null): Promise<Exchange> {
   const form = elements.get("#checkout");
-  const submit = form?.listeners.get("submit");
-  expect(submit, "browser checkout form handler is registered").toBeTypeOf("function");
-  if (!form || !submit) throw new Error("unreachable");
-  form.values = coupon === null ? {} : { coupon };
-  const before = calls.length;
-  submit({ preventDefault() {}, target: form });
-  expect(calls.length, "checkout submit sends a request").toBe(before + 1);
-  const call = calls[calls.length - 1];
-  const { status, text } = await call.result;
-  return {
-    path: call.path,
-    sent: parse(String(call.init?.body)),
-    status,
-    body: parse(text),
-  };
-}
-
-async function postOrder(body: unknown) {
-  const response = await realFetch(`${base}/api/orders`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  return { status: response.status, body: parse(await response.text()) };
-}
-
-describe("checkout without a coupon", () => {
-  for (const coupon of [null, ""]) {
-    test(`browser checkout with coupon field ${JSON.stringify(coupon)} succeeds at full price`, async () => {
-      const result = await submitCheckout(coupon);
-      expect(result.path).toBe("/api/orders");
-      expect(result.sent, "browser omits empty coupon").not.toHaveProperty("coupon");
-      expect(
-        { status: result.status, body: result.body },
-        `order without coupon failed: ${JSON.stringify(result.body)}`,
-      ).toMatchObject({ status: 201, body: { total: 240000 } });
-    });
-  }
-
-  test("browser checkout with WELCOME still gets the discount", async () => {
-    const result = await submitCheckout(" welcome ");
-    expect({ status: result.status, body: result.body }).toMatchObject({
-      status: 201,
-      body: { total: 216000 },
-    });
-  });
-
-  const cases = [
-    { items: [{ productId: 2, quantity: 2 }], total: 130000 },
-    {
-      items: [
-        { productId: 3, quantity: 1 },
-        { productId: 2, quantity: 1 },
-      ],
-      total: 155000,
+  const submit = form?.listeners.submit;
+  if (!submit) throw new Error("checkout form handler was not registered by public/app.js");
+  const before = exchanges.length;
+  submit({ preventDefault() {}, target: { fields: { coupon } } });
+  await vi.waitFor(
+    () => {
+      if (exchanges.length <= before) throw new Error("order request was not sent");
     },
-  ];
-  for (const { items, total } of cases) {
-    test(`order ${JSON.stringify(items)} without coupon field succeeds`, async () => {
-      const result = await postOrder({ items });
-      expect(result, `order without coupon failed: ${JSON.stringify(result.body)}`).toMatchObject({
-        status: 201,
-        body: { total },
-      });
+    { timeout: 5000 },
+  );
+  return exchanges[before];
+}
+
+async function countOrders(): Promise<number> {
+  const response = await realFetch(`${base}/api/orders/count`);
+  const payload = (await response.json()) as { count: number };
+  return payload.count;
+}
+
+describe("checkout form of the browser client", () => {
+  test.each([
+    [null, 240000],
+    ["", 240000],
+    ["welcome", 216000],
+    [" Welcome ", 216000],
+    ["OTHER", 240000],
+  ])("creates an order for coupon field %j", async (coupon, expectedTotal) => {
+    const before = await countOrders();
+    const exchange = await submitCheckout(coupon);
+    expect(exchange.path).toBe("/api/orders");
+    expect(
+      { status: exchange.status, payload: exchange.payload },
+      `order with coupon field ${JSON.stringify(coupon)} must be created, got ${JSON.stringify(exchange.payload)}`,
+    ).toMatchObject({ status: 201, payload: { total: expectedTotal } });
+    expect(exchange.payload).toHaveProperty("id");
+    expect(await countOrders()).toBe(before + 1);
+    expect(elements.get("#status")?.dataset.kind).toBe("success");
+  });
+});
+
+describe("POST /api/orders without coupon", () => {
+  test.each([
+    [[{ productId: 2, quantity: 2 }], 130000],
+    [
+      [
+        { productId: 3, quantity: 1 },
+        { productId: 1, quantity: 1 },
+      ],
+      330000,
+    ],
+  ])("charges full price for items %j", async (items, expectedTotal) => {
+    const response = await realFetch(`${base}/api/orders`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items }),
     });
-  }
+    const payload = parse(await response.text());
+    expect(
+      { status: response.status, payload },
+      `order without coupon must be created, got ${JSON.stringify(payload)}`,
+    ).toMatchObject({ status: 201, payload: { total: expectedTotal } });
+  });
 });
